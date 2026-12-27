@@ -258,6 +258,38 @@ static void interrupt(sample_t *sample_q, int num_cycles, instruction_t *instruc
    PC = vector;
 }
 
+// The address used by the indirect modes that a 1MHz device could be accessed with, or -1
+static int get_indirect_ea(sample_t *sample_q, InstrType *instr) {
+   int ea;
+   switch (instr->mode) {
+   case INDX:
+      return (sample_q[4].data << 8) + sample_q[3].data;
+   case INDY:
+      ea = (sample_q[3].data << 8) + sample_q[2].data;
+      return (Y >= 0) ? ((ea + Y) & 0xffff) : ea;
+   case IND:
+      return (sample_q[3].data << 8) + sample_q[2].data;
+   default:
+      return -1;
+   }
+}
+
+// Master devices that are accessed at 1MHz
+static int is_master_1mhz(int ea, int write) {
+   int page = ea >> 8;
+   int op1  = ea & 0xff;
+   return (page == 0xfc) ||              // &FC00-&FCFF
+          (page == 0xfd) ||              // &FD00-&FDFF
+          (page == 0xfe && (
+          ((op1 & 0xE0) == 0x00) ||      // &FE00-&FE1F
+          ((op1 & 0xFC) == 0x28) ||      // &FE28-&FE2B, the disc controller
+          (((op1 & 0xFC) == 0x24) && write) || // &FE24-&FE27, the drive control latch, when written only
+          ((op1 & 0xC0) == 0x40) ||      // &FE40-&FE7F
+          ((op1 & 0xE0) == 0x80) ||      // &FE80-&FE9F
+          ((op1 & 0xE0) == 0xC0)         // &FEC0-&FEDF
+          ));
+}
+
 static int get_num_cycles(sample_t *sample_q, int intr_seen) {
 
    static int mhz1_phase = 1;
@@ -402,17 +434,8 @@ static int get_num_cycles(sample_t *sample_q, int intr_seen) {
    // Master specific behaviour to remain in sync if rdy is not available
    if (master_nordy) {
       if (instr->len == 3) {
-         if ((op2 == 0xfc) ||              // &FC00-&FCFF
-             (op2 == 0xfd) ||              // &FD00-&FDFF
-             (op2 == 0xfe && (
-             ((op1 & 0xE0) == 0x00) ||     // &FE00-&FE1F
-             ((op1 & 0xFC) == 0x28) ||     // &FE28-&FE2B, the disc controller
-             (((op1 & 0xFC) == 0x24) &&    // &FE24-&FE27, the drive control latch, when written only
-              (opcode == 0x8C || opcode == 0x8D || opcode == 0x8E || opcode == 0x9C || opcode == 0x9D)) ||
-             ((op1 & 0xC0) == 0x40) ||     // &FE40-&FE7F
-             ((op1 & 0xE0) == 0x80) ||     // &FE80-&FE9F
-             ((op1 & 0xE0) == 0xC0)        // &FEC0-&FEDF
-            ))) {
+         int write = opcode == 0x8C || opcode == 0x8D || opcode == 0x8E || opcode == 0x9C || opcode == 0x9D;
+         if (is_master_1mhz((op2 << 8) | op1, write)) {
             // Use STA/STX/STA to determine 1MHz clock phase
             if (opcode == 0x8C || opcode == 0x8D || opcode == 0x8E) {
                if (sample_q[3].data == sample_q[4].data) {
@@ -438,6 +461,20 @@ static int get_num_cycles(sample_t *sample_q, int intr_seen) {
                cycle_count += 1 + mhz1_phase;
             }
          }
+      } else if (is_master_1mhz(get_indirect_ea(sample_q, instr), instr->optype == WRITEOP)) {
+         // The cycle that accesses the device. In decimal mode there is one more after it.
+         int last = cycle_count - 1 - (instr->decimalcorrect && D == 1);
+         // mhz1_phase is for an access in cycle 3, or any odd cycle. In an even one it's the opposite.
+         int even = !(last & 1);
+         // Use STA to determine 1MHz clock phase
+         if (instr->optype == WRITEOP) {
+            if (sample_q[last].data == sample_q[last + 1].data) {
+               mhz1_phase = (sample_q[last].data == sample_q[last + 2].data) ^ even;
+            } else {
+               printf("fail: 1MHz access not extended as expected\n");
+            }
+         }
+         cycle_count += 1 + (mhz1_phase ^ even);
       }
       // Toggle the phase every cycle
       mhz1_phase ^= (cycle_count & 1);
